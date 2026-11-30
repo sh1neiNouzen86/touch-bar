@@ -26,6 +26,7 @@ import calendar
 import base64
 import configparser
 from collections import deque
+import fcntl
 import hashlib
 import html
 import glob
@@ -92,10 +93,29 @@ BUTTON_SPACING = 16
 # button list, and the stale index either panics it (it indexes unguarded at
 # main.rs:1047) or releases the wrong key. So: never write the config while a
 # finger is down, and always emit the same number of buttons.
-TOUCHBAR_BACKLIGHT = "/sys/class/backlight/appletb_backlight"
-DIGITIZER_NAME = "Apple Inc. Touch Bar Display Touchpad"
-KEYBOARD_NAME = "Apple Inc. Apple Internal Keyboard / Trackpad"
+BACKLIGHT_ROOT = "/sys/class/backlight"
+# The Touch Bar's own strip is a backlight device too. T2 Macs call it
+# appletb_backlight; Apple silicon exposes the DSI panel (tiny-dfr looks for
+# the same two names).
+TOUCHBAR_BACKLIGHTS = ("appletb_backlight", "228600000.dsi.0")
+# Exact input-device names, tried in order. T2 Macs publish the digitizer and
+# keyboard under Apple's USB names; Apple silicon (Asahi) names the digitizer
+# after the model ("MacBookPro17,1 Touch Bar") and the keyboard "Apple SPI
+# Keyboard".
+DIGITIZER_NAMES = (
+    "Apple Inc. Touch Bar Display Touchpad",
+    re.compile(r"MacBook[A-Za-z]*\d+,\d+ Touch Bar"),
+)
+KEYBOARD_NAMES = (
+    "Apple Inc. Apple Internal Keyboard / Trackpad",
+    "Apple SPI Keyboard",
+)
+INPUT_DEVICES = "/proc/bus/input/devices"
 INPUT_EVENT = struct.Struct("llHHi")
+# EVIOCGABS(code): read the kernel's struct input_absinfo for an axis.
+EVIOCGABS = 0x80184540
+# What the T2 digitizer reports; used when the kernel will not say.
+LEGACY_DIGITIZER_RANGE = (0, 32767)
 EV_KEY = 0x01
 EV_ABS = 0x03
 BTN_TOUCH = 0x14A
@@ -113,8 +133,9 @@ GATE_TIMEOUT = 1.5
 AWAKE_AFTER_CHANGE = 40.0
 
 # A deliberate horizontal drag pages browser tabs instead of firing the tile
-# under the release point. The digitizer reports the full bar as 0..32767.
-SWIPE_THRESHOLD_RAW = 2800
+# under the release point, as a fraction of the bar's width (the T2 digitizer
+# reports the full bar as 0..32767; Apple silicon reports 0..~23044).
+SWIPE_THRESHOLD = 2800 / 32767.0
 SWIPE_MAX_SECONDS = 1.8
 BROWSER_POLL = 0.65
 
@@ -958,8 +979,8 @@ class SystemStats:
         batteries = sorted(glob.glob("/sys/class/power_supply/BAT*"))
         self._battery_dir = batteries[0] if batteries else None
         # The Touch Bar's own strip is a backlight device too; skip it.
-        screens = sorted(p for p in glob.glob("/sys/class/backlight/*")
-                         if "appletb" not in p)
+        screens = sorted(p for p in glob.glob(BACKLIGHT_ROOT + "/*")
+                         if os.path.basename(p) not in TOUCHBAR_BACKLIGHTS)
         self._backlight_dir = screens[0] if screens else None
         keyboards = sorted(glob.glob("/sys/class/leds/*kbd_backlight*"))
         self._kbd_dir = keyboards[0] if keyboards else None
@@ -3119,7 +3140,7 @@ class TouchBar:
                         daemon="football:next-view")
         trailing = self.mode_group() if embedded else \
             [spec("", None, fill="sunken", fg="muted", size=24,
-                  daemon="page:football")]
+                  daemon="page:auto")]
         budget = max(1, int(self.config["settings"]["slots"]) - 1
                      - sum(max(1, int(t.get("stretch", 1) or 1)) for t in trailing))
         with pl.lock:
@@ -4361,38 +4382,77 @@ def watch_hyprland(bar):
         time.sleep(1)                 # Hyprland restarted; reconnect
 
 
-def find_input_device(name):
-    """Return the event node for an exact input-device name."""
-    block = []
-    for line in open("/proc/bus/input/devices"):
-        if line.strip():
-            block.append(line)
-            continue
-        text = "".join(block)
-        block = []
-        if 'N: Name="%s"' % name in text:
-            match = re.search(r"Handlers=.*?(event\d+)", text)
-            if match:
-                return "/dev/input/" + match.group(1)
+def find_input_device(*names, source=None):
+    """Return the event node of the first device matching `names`.
+
+    Each name is an exact device name or a compiled regex that must match the
+    whole name; earlier names win over later ones.
+    """
+    devices = []
+    with open(source or INPUT_DEVICES) as handle:
+        text = handle.read()
+    for block in text.split("\n\n"):
+        name = re.search(r'^N: Name="(.*)"$', block, re.MULTILINE)
+        node = re.search(r"^H: Handlers=.*?\b(event\d+)", block, re.MULTILINE)
+        if name and node:
+            devices.append((name.group(1), node.group(1)))
+    for wanted in names:
+        for name, node in devices:
+            matched = wanted.fullmatch(name) if hasattr(wanted, "fullmatch") \
+                else name == wanted
+            if matched:
+                return "/dev/input/" + node
     return None
 
 
 def find_digitizer():
     """The Touch Bar's own touch surface, so we can tell when a finger is down."""
-    return find_input_device(DIGITIZER_NAME)
+    return find_input_device(*DIGITIZER_NAMES)
+
+
+def find_keyboard():
+    return find_input_device(*KEYBOARD_NAMES)
+
+
+def read_abs_range(handle, code):
+    """The (min, max) the kernel advertises for an absolute axis, if any."""
+    info = bytearray(struct.calcsize("6i"))
+    try:
+        fcntl.ioctl(handle.fileno(), EVIOCGABS + code, info)
+    except (OSError, ValueError):
+        return None
+    _, low, high, _, _, _ = struct.unpack("6i", info)
+    return (low, high) if high > low else None
+
+
+def axis_fraction(value, span):
+    """Where `value` sits on an axis spanning (low, high), as 0.0 .. 1.0."""
+    low, high = span
+    return max(0.0, min(1.0, (value - low) / float(high - low)))
+
+
+def touchbar_backlight(root=None):
+    """Directory of the Touch Bar strip's own backlight, if there is one."""
+    root = root or BACKLIGHT_ROOT
+    for name in TOUCHBAR_BACKLIGHTS:
+        path = os.path.join(root, name)
+        if os.path.isdir(path):
+            return path
+    return None
 
 
 def watch_fn(bar):
     """Use a Fn tap as the hardware-dashboard toggle without mid-press reloads."""
-    path = find_input_device(KEYBOARD_NAME)
+    path = find_keyboard()
     if not path:
         sys.stderr.write("omarchy-touchbar: no internal keyboard; Fn is ungated\n")
         return
+    complained = False
     while True:
         # Event nodes renumber when the T2 re-enumerates after suspend, so a
         # remembered path can go permanently dead. Re-resolve on every
         # (re)connect and keep the old path only while the device is missing.
-        path = find_input_device(KEYBOARD_NAME) or path
+        path = find_keyboard() or path
         try:
             with open(path, "rb", buffering=0) as handle:
                 while True:
@@ -4409,6 +4469,13 @@ def watch_fn(bar):
                         bar.fn_down = False
                         bar.touch_released_at = time.monotonic()
                         bar.flush()
+        except PermissionError as exc:
+            bar.fn_down = False
+            if not complained:
+                complained = True
+                sys.stderr.write(
+                    "omarchy-touchbar: cannot read %s (%s); the Fn tap is ignored "
+                    "until your user is in the input group\n" % (path, exc))
         except OSError:
             bar.fn_down = False
         time.sleep(2)
@@ -4420,32 +4487,43 @@ def watch_touches(bar):
         sys.stderr.write("omarchy-touchbar: no Touch Bar digitizer; repaints are ungated\n")
         return
     raw_x = None
+    frac_x = None
     start_x = None
+    start_frac = None
     started_at = 0.0
+    complained = False
     while True:
         # Same trap as watch_fn: the digitizer's event node renumbers across
         # suspend, and reopening the stale path would ignore touches forever.
         path = find_digitizer() or path
         try:
             with open(path, "rb", buffering=0) as handle:
+                # T2 reports 0..32767 across the bar; Apple silicon reports
+                # the panel's own size (~0..23044). Ask the kernel instead of
+                # assuming, so a tap lands on the tile under the finger.
+                spans = {code: read_abs_range(handle, code) or LEGACY_DIGITIZER_RANGE
+                         for code in (ABS_X, ABS_MT_POSITION_X)}
+                complained = False
                 while True:
                     data = handle.read(INPUT_EVENT.size)
                     if not data or len(data) < INPUT_EVENT.size:
                         break
                     _, _, etype, code, value = INPUT_EVENT.unpack(data)
-                    if etype == EV_ABS and code in (ABS_X, ABS_MT_POSITION_X):
+                    if etype == EV_ABS and code in spans:
                         raw_x = value
+                        frac_x = axis_fraction(value, spans[code])
                         if bar.drag and bar.touch_down:
-                            bar.move_drag(raw_x / 32767.0 * BAR_WIDTH)
+                            bar.move_drag(frac_x * BAR_WIDTH)
                     if etype == EV_KEY and code == BTN_TOUCH:
                         if value:
                             if not bar.touch_down:
                                 start_x = raw_x
+                                start_frac = frac_x
                                 started_at = time.monotonic()
                                 bar.touch_down = True
-                                if raw_x is not None:
+                                if frac_x is not None:
                                     try:
-                                        bar.begin_drag(raw_x / 32767.0 * BAR_WIDTH)
+                                        bar.begin_drag(frac_x * BAR_WIDTH)
                                     except Exception as exc:  # noqa: BLE001
                                         sys.stderr.write(
                                             "omarchy-touchbar: drag failed: %s\n" % exc)
@@ -4458,12 +4536,12 @@ def watch_touches(bar):
                                                   "level": bar.drag_level}
                                 bar.end_drag()
                                 continue
-                            if raw_x is not None:
-                                pixel_x = max(0.0, min(BAR_WIDTH - 0.01,
-                                    raw_x / 32767.0 * BAR_WIDTH))
+                            if frac_x is not None:
+                                pixel_x = max(0.0, min(BAR_WIDTH - 0.01, frac_x * BAR_WIDTH))
                                 elapsed = time.monotonic() - started_at
                                 delta = raw_x - start_x if start_x is not None else 0
-                                swiped = abs(delta) >= SWIPE_THRESHOLD_RAW \
+                                swiped = start_frac is not None \
+                                    and abs(frac_x - start_frac) >= SWIPE_THRESHOLD \
                                     and elapsed <= SWIPE_MAX_SECONDS
                                 if swiped:
                                     direction = "left" if delta < 0 else "right"
@@ -4493,6 +4571,15 @@ def watch_touches(bar):
                                     except Exception as exc:  # keep touch thread alive
                                         sys.stderr.write(
                                             "omarchy-touchbar: touch action failed: %s\n" % exc)
+        except PermissionError as exc:
+            # Say so once: a silent retry loop looks exactly like a bar that
+            # simply ignores every tap.
+            if not complained:
+                complained = True
+                sys.stderr.write(
+                    "omarchy-touchbar: cannot read %s (%s); taps are ignored until "
+                    "your user is in the input group (sudo usermod -aG input $USER, "
+                    "then log in again)\n" % (path, exc))
         except OSError:
             pass
         bar.touch_down = False          # never latch the gate across a reconnect
@@ -4560,12 +4647,15 @@ def keep_awake(bar):
     Needs write access to the backlight attribute; without the udev rule from
     install.sh this quietly does nothing.
     """
+    backlight = touchbar_backlight()
+    if not backlight:
+        return
     try:
-        with open(os.path.join(TOUCHBAR_BACKLIGHT, "max_brightness")) as handle:
+        with open(os.path.join(backlight, "max_brightness")) as handle:
             full = str(int(handle.read().strip()))
     except (OSError, ValueError):
         return
-    path = os.path.join(TOUCHBAR_BACKLIGHT, "brightness")
+    path = os.path.join(backlight, "brightness")
     complained = False
     while True:
         recent = time.monotonic() - bar.last_change < AWAKE_AFTER_CHANGE
@@ -4580,7 +4670,7 @@ def keep_awake(bar):
                     complained = True
                     sys.stderr.write(
                         "omarchy-touchbar: cannot hold the backlight on (%s); "
-                        "re-run install.sh to add the udev rule\n" % exc)
+                        "your user needs the input group and the udev rule from install.sh\n" % exc)
         time.sleep(2)
 
 

@@ -3,3 +3,7 @@
 ACTION=="add", SUBSYSTEM=="backlight", KERNEL=="appletb_backlight", \
   RUN+="/usr/bin/chgrp input /sys/class/backlight/appletb_backlight/brightness", \
   RUN+="/usr/bin/chmod g+w /sys/class/backlight/appletb_backlight/brightness"
+# Apple silicon: the strip is the DSI panel.
+ACTION=="add", SUBSYSTEM=="backlight", KERNEL=="228600000.dsi.0", \
+  RUN+="/usr/bin/chgrp input /sys/class/backlight/228600000.dsi.0/brightness", \
+  RUN+="/usr/bin/chmod g+w /sys/class/backlight/228600000.dsi.0/brightness"

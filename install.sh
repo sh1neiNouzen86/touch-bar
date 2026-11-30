@@ -86,13 +86,27 @@ if [[ ! -d /etc/tiny-dfr || ! -w /etc/tiny-dfr ]]; then
   /usr/bin/sudo /usr/bin/chown "$(/usr/bin/id -un):$(/usr/bin/id -gn)" /etc/tiny-dfr/config.toml
 fi
 
+# The daemon reads taps from the raw digitizer (and Fn from the keyboard), and
+# those nodes are root:input 0660. A `uaccess` rule cannot help: on Apple silicon
+# the Touch Bar lives on its own udev seat that no login session owns. Without
+# this the bar draws but ignores every touch.
+if ! /usr/bin/id -nG | /usr/bin/tr ' ' '\n' | /usr/bin/grep -qx input; then
+  echo "Adding $(/usr/bin/id -un) to the input group so touches can be read (sudo required)."
+  /usr/bin/sudo /usr/bin/usermod -aG input "$(/usr/bin/id -un)"
+  echo "Log out and back in once so the new group applies to the daemon."
+fi
+
 backlight_rule=/etc/udev/rules.d/99-touchbar-backlight.rules
-if [[ ! -e $backlight_rule ]]; then
+if ! /usr/bin/cmp -s "$project_dir/integration/99-touchbar-backlight.rules" "$backlight_rule" 2>/dev/null; then
   echo "Allowing the session to hold the Touch Bar backlight on (sudo required)."
   /usr/bin/sudo /usr/bin/install -m 0644 "$project_dir/integration/99-touchbar-backlight.rules" "$backlight_rule"
   /usr/bin/sudo /usr/bin/udevadm control --reload-rules
-  /usr/bin/sudo /usr/bin/chgrp input /sys/class/backlight/appletb_backlight/brightness
-  /usr/bin/sudo /usr/bin/chmod g+w /sys/class/backlight/appletb_backlight/brightness
+  # T2 calls the strip's backlight appletb_backlight, Apple silicon the DSI panel.
+  for strip in /sys/class/backlight/appletb_backlight /sys/class/backlight/228600000.dsi.0; do
+    [[ -e $strip/brightness ]] || continue
+    /usr/bin/sudo /usr/bin/chgrp input "$strip/brightness"
+    /usr/bin/sudo /usr/bin/chmod g+w "$strip/brightness"
+  done
 fi
 
 panel_reset=/usr/local/lib/touchbar-panel-reset

@@ -127,6 +127,20 @@ class Football(unittest.TestCase):
         bar.config["settings"]["football"] = False
         self.assertNotIn("football", bar.pages())
 
+    def test_close_button_leaves_the_football_page(self):
+        # The standalone page has no mode button, only a close glyph. It used to
+        # send "page:football", which re-selects the page you are already on, so
+        # every tap did nothing and the bar was stuck there.
+        bar = tb.TouchBar()
+        bar.render = lambda *a, **k: None
+        bar.football = self.pl
+        bar.page = "football"
+        close = bar.specs()[-1]
+        self.assertTrue(close["daemon"])
+        bar.handle_touch_action(close["daemon"])
+        self.assertNotEqual(bar.page, "football")
+        self.assertEqual(bar.page, "auto")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

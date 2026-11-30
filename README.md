@@ -57,7 +57,8 @@ full-height, themed interface that follows the focused app.
 ## Requirements
 
 - Omarchy with Hyprland
-- A supported Apple T2 Touch Bar exposed through Linux input devices
+- A supported Apple T2 Touch Bar exposed through Linux input devices, or an
+  Apple silicon (Asahi) MacBook Pro Touch Bar (`MacBookPro17,1 Touch Bar`)
 - `tiny-dfr`
 - Python 3.11 or newer
 - `wtype`, `librsvg` (`rsvg-convert`), `brightnessctl`, `wpctl`
@@ -93,6 +94,22 @@ the Omarchy theme hook, and starts the daemon. It asks for `sudo` only to
 prepare `/etc/tiny-dfr`, allow the session to hold the Touch Bar backlight,
 and install the post-resume panel reset. `./uninstall.sh` reverses the
 user-level parts.
+
+### Touch input needs the `input` group
+
+`tiny-dfr` only draws the generated tiles; every tap, swipe and slider drag is
+resolved by the daemon from the raw touch surface, and the Fn tap and the
+keep-awake backlight write use the keyboard and backlight nodes. All of them
+are `root:input`, so if your user is not in the `input` group the bar looks
+right and ignores every touch (the daemon logs `cannot read /dev/input/eventN`
+once). `install.sh` adds you; to do it by hand:
+
+```bash
+sudo usermod -aG input $USER    # then log out and back in
+```
+
+A `uaccess` udev rule is not enough: on Apple silicon the Touch Bar sits on its
+own seat (`seat-touchbar`) that no login session owns, so no ACL is granted.
 
 ## Commands
 
